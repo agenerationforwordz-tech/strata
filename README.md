@@ -182,8 +182,8 @@ The repo ships with a **pre-populated demo database**: 666 curated thoughts abou
 git clone https://github.com/agenerationforwordz-tech/strata.git
 cd strata
 
-python -m venv venv
-source venv/bin/activate     # Windows: venv\Scripts\activate
+python3 -m venv venv
+source venv/bin/activate
 pip install -r requirements.txt
 
 # Drop the curated demo dataset into place
@@ -193,6 +193,21 @@ cp demo/strata.db data/strata.db
 # Run with demo mode so blank passwords work for visitors
 STRATA_DEMO_MODE=true python server.py
 ```
+
+The same steps in Windows PowerShell:
+
+```powershell
+git clone https://github.com/agenerationforwordz-tech/strata.git
+cd strata
+py -m venv venv
+venv\Scripts\python -m pip install -r requirements.txt
+mkdir data
+copy demo\strata.db data\strata.db
+$env:STRATA_DEMO_MODE = "true"
+venv\Scripts\python server.py
+```
+
+Strata needs Python 3.11 or newer. On Ubuntu, Debian or Raspberry Pi OS, run `sudo apt install git python3-venv` first.
 
 > ⏱️ **First install takes 5–15 minutes.** `pip install -r requirements.txt` downloads about **700 MB** of binary wheels for the embedding model runtime (`fastembed`, `onnxruntime`, `numpy`, `transformers` tokenizer support). **Don't kill the install if it appears stuck** — it's downloading binaries in the background. Subsequent installs reuse the venv and take seconds. Run with `pip install -r requirements.txt --progress-bar on` if you want to watch the byte count tick up.
 
@@ -232,15 +247,13 @@ A few Windows-specific gotchas worth knowing about:
 git clone https://github.com/agenerationforwordz-tech/strata.git
 cd strata
 
-python -m venv venv
-source venv/bin/activate  # Linux/macOS
-# or: venv\Scripts\activate  # Windows
+python3 -m venv venv      # Windows: py -m venv venv
+source venv/bin/activate  # Windows: venv\Scripts\activate
 
 pip install -r requirements.txt
 
-# Optional: legacy fallback admin key for delete operations.
-# In v2, every agent has its own key issued from /admin/agents,
-# but this admin key is required for destructive operations.
+# Optional: the admin key turns on delete_thought. Without it, deletes stay off.
+# Windows PowerShell: $env:STRATA_ADMIN_KEY = "different-key-for-delete-ops"
 export STRATA_ADMIN_KEY="different-key-for-delete-ops"
 
 python server.py
@@ -248,7 +261,13 @@ python server.py
 
 > ⏱️ Same first-install warning as above — `pip install -r requirements.txt` is downloading ~700 MB of binary wheels for the embedding model runtime. Plan for 5–15 minutes on first install.
 
-After the server starts, open `http://localhost:4320/admin/agents` to register your first agent. Per-agent keys are how AI clients connect — see the "Connecting your AI" section below.
+After the server starts:
+
+1. Open `http://localhost:4320/dashboard`, set your password, and save the 12 recovery words.
+2. In the same browser, open `http://localhost:4320/admin/agents` and create your first agent. Your dashboard login opens this page.
+3. Copy the agent's key into your AI client.
+
+Every MCP tool needs an agent key. Per-agent keys are how AI clients connect — see the "Connecting your AI" section below.
 
 Server runs at `http://0.0.0.0:4320`.
 
@@ -262,12 +281,12 @@ Strata ships as a Claude Code plugin. Add the marketplace once, then install:
 
 ```bash
 claude plugin marketplace add agenerationforwordz-tech/strata-plugins
-claude plugin install strata@strata-plugins
+claude plugin install strata@Strata-plugins
 ```
 
-During install you'll be prompted for two things:
-- **`strata_url`** — e.g. `http://localhost:4320/mcp` for a local install
-- **`strata_api_key`** — the agent key you copied from `/admin/agents`
+The plugin reads two environment variables. Set both before you start Claude Code:
+- **`STRATA_URL`**: `http://localhost:4320/mcp` for a local install
+- **`STRATA_API_KEY`**: the agent key you copied from `/admin/agents`
 
 Restart Claude Code and your AI has persistent memory across every session.
 

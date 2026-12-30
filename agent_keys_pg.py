@@ -13,7 +13,8 @@ import psycopg2
 import psycopg2.extras
 
 # Use the shared PostgreSQL connection pool from db.py
-from db import _get_conn
+# WHY db_pg and not db: db.py is only a backend switch, and "import *" skips names starting with "_".
+from db_pg import _get_conn
 
 
 def init_agent_keys_table():
@@ -51,7 +52,12 @@ def create_agent(agent_name, can_read=True, can_write=True, can_delete=False, ca
                 conn.commit()
                 cur.execute("SELECT * FROM agent_keys WHERE api_key = %s", (api_key,))
                 row = cur.fetchone()
-                return dict(row), None
+                agent = dict(row)
+                # Dates become text so the caller can turn the result into JSON (same as get_agent)
+                for field in ("created_at", "last_used"):
+                    if agent.get(field):
+                        agent[field] = agent[field].isoformat()
+                return agent, None
             except psycopg2.IntegrityError:
                 conn.rollback()
                 return None, "Key collision (extremely rare). Try again."

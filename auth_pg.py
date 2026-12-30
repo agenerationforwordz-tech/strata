@@ -98,7 +98,7 @@ def _get_db():
         port=int(os.environ.get("STRATA_PG_PORT", "5432")),
         dbname=os.environ.get("STRATA_PG_DB", "strata_db"),
         user=os.environ.get("STRATA_PG_USER", "strata"),
-        password=os.environ.get("STRATA_PG_PASSWORD", "strata_brain_2026"),
+        password=os.environ.get("STRATA_PG_PASSWORD", ""),
     )
     return _PGConnWrapper(conn)
 
@@ -113,21 +113,28 @@ def init_auth_tables():
         migrations = [
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS device_name TEXT DEFAULT ''",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS seed_hash TEXT",
+            # Older tables required a username that setup never fills in, which stopped the first login.
+            # Make it optional and keep the column and its data. Fails harmlessly where it doesn't exist.
+            "ALTER TABLE users ALTER COLUMN username DROP NOT NULL",
+            "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS id SERIAL",
             "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS device_name TEXT DEFAULT ''",
             "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS remember_days INTEGER DEFAULT 30",
             "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS last_used TIMESTAMPTZ",
             "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS name_changed_at TIMESTAMPTZ",
             "ALTER TABLE login_history ADD COLUMN IF NOT EXISTS device_name TEXT DEFAULT ''",
             "ALTER TABLE login_history ADD COLUMN IF NOT EXISTS user_agent TEXT DEFAULT ''",
+            "ALTER TABLE login_history ADD COLUMN IF NOT EXISTS user_id INTEGER",
+            "ALTER TABLE login_history ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW()",
             "CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions(token)",
             "CREATE INDEX IF NOT EXISTS idx_login_history_created ON login_history(created_at)",
         ]
         for stmt in migrations:
+            # One commit per step, so a step that fails can't undo the ones before it
             try:
                 cur.execute(stmt)
+                conn.commit()
             except Exception:
                 conn.rollback()
-        conn.commit()
         cur.close()
         print("[auth] Auth tables verified")
     finally:
@@ -183,7 +190,7 @@ def is_setup_complete():
     """Check if the initial account has been created."""
     conn = _get_db()
     try:
-        count = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        count = conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()["cnt"]
         return count > 0
     except psycopg2.OperationalError:
         # Table might not exist yet on very first run
@@ -379,7 +386,7 @@ def is_device_name_taken(device_name, exclude_session_token=None):
                    WHERE LOWER(device_name) = LOWER(%s) AND expires_at > %s""",
                 (device_name.strip(), datetime.now().isoformat()),
             ).fetchone()
-        return row[0] > 0
+        return row["count"] > 0
     finally:
         conn.close()
 
@@ -418,7 +425,7 @@ def record_login(user_id, device_name="", ip_address="", user_agent="", success=
         conn.execute(
             """INSERT INTO login_history (user_id, device_name, ip_address, user_agent, success)
                VALUES (%s, %s, %s, %s, %s)""",
-            (user_id, device_name[:100], ip_address[:45], user_agent[:500], 1 if success else 0),
+            (user_id, device_name[:100], ip_address[:45], user_agent[:500], bool(success)),
         )
         # Keep history from growing forever — cap at 500 entries
         conn.execute("""

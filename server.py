@@ -22,7 +22,7 @@ from datetime import datetime
 # Add project dir to path so imports work
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import Context, FastMCP
 from starlette.routing import Route
 from starlette.responses import JSONResponse, Response
 
@@ -30,7 +30,8 @@ from config import (
     HOST, PORT, SERVER_NAME, DEFAULT_SEARCH_LIMIT, DEFAULT_RECENT_LIMIT,
     DEFAULT_RECENT_HOURS, VALID_TYPES, DEDUP_THRESHOLD,
     MAX_CONTENT_LENGTH, MAX_TAGS, MAX_PEOPLE, MAX_TAG_LENGTH, MAX_PERSON_LENGTH,
-    API_KEY, AUTH_ENABLED, ADMIN_KEY,
+    API_KEY, AUTH_ENABLED, ADMIN_KEY, DEMO_MODE, DEMO_BYPASS_PASSWORD,
+    DATA_DIR,
 )
 import db
 import agent_keys
@@ -334,6 +335,79 @@ auth.init_auth_tables()  # Dashboard login/session/seed tables
 # MCP TOOLS — These are what Claude Code / Codex see and call
 # ============================================================
 
+def _mcp_api_key(ctx):
+    """Pull the calling agent's key from the MCP request headers (X-API-Key or
+    Authorization: Bearer). Mirrors delete_thought's extraction. Returns the key
+    string, or "" when there is no MCP request context / no header present."""
+    try:
+        req = ctx.request_context.request if ctx is not None else None
+        if req is None:
+            return ""
+        api_key = (req.headers.get("x-agent-key", "")
+                   or req.headers.get("x-api-key", "") or "")
+        if not api_key:
+            ah = req.headers.get("authorization", "") or ""
+            if ah.startswith("Bearer "):
+                api_key = ah[7:]
+        return api_key or ""
+    except Exception:
+        return ""
+
+
+def _require_write(ctx):
+    """Gate an MCP write tool on the caller's can_write permission.
+
+    Returns None when the write is ALLOWED, or an error STRING (returned verbatim
+    by the tool) when BLOCKED. Same trust model as delete_thought: the human
+    ADMIN_KEY always passes; otherwise the X-API-Key / Bearer header must map to
+    an ENABLED agent whose can_write is ON. No-op when AUTH_ENABLED is false, to
+    match check_auth() semantics.
+    """
+    if not AUTH_ENABLED:
+        return None
+    api_key = _mcp_api_key(ctx)
+    if not api_key:
+        return ("WRITE BLOCKED: this Strata requires a write-enabled agent key. "
+                "Send it via the X-API-Key header (or Authorization: Bearer).")
+    if (ADMIN_KEY and hmac.compare_digest(api_key, ADMIN_KEY)):
+        return None
+    agent = agent_keys.get_agent_by_key(api_key)
+    if not agent or not agent.get("enabled"):
+        return "WRITE BLOCKED: unknown or disabled agent key."
+    if not agent.get("can_write"):
+        return ("WRITE BLOCKED: agent '%s' is READ-ONLY (can_write is off). Turn on "
+                "write permission in the /admin/agents panel if it should write."
+                % agent.get("agent_name"))
+    return None
+
+
+def _require_read(ctx):
+    """Gate an MCP READ tool on a valid, enabled agent key with can_read.
+
+    Returns None when the read is ALLOWED, or an error STRING (returned verbatim
+    by the tool) when BLOCKED. This is the rogue-agent killswitch: with no key,
+    or a disabled/revoked key, an agent cannot read the memory at all - disabling
+    a key in /admin/agents instantly cuts off its reads as well as its writes.
+    The human ADMIN_KEY always passes. No-op when AUTH_ENABLED is false, to match
+    check_auth() / _require_write() semantics.
+    """
+    if not AUTH_ENABLED:
+        return None
+    api_key = _mcp_api_key(ctx)
+    if not api_key:
+        return ("READ BLOCKED: this Strata requires an agent key on every tool. "
+                "Send it via the X-API-Key header (or Authorization: Bearer).")
+    if (ADMIN_KEY and hmac.compare_digest(api_key, ADMIN_KEY)):
+        return None
+    agent = agent_keys.get_agent_by_key(api_key)
+    if not agent or not agent.get("enabled"):
+        return "READ BLOCKED: unknown or disabled agent key."
+    if not agent.get("can_read"):
+        return ("READ BLOCKED: agent '%s' has read permission turned off. Enable "
+                "can_read in the /admin/agents panel." % agent.get("agent_name"))
+    return None
+
+
 @mcp.tool()
 def capture_thought(
     content: str,
@@ -346,6 +420,7 @@ def capture_thought(
     trigger: str = "unknown",
     status: str = "none",
     priority: int = 0,
+    ctx: Context = None,
 ) -> str:
     """Store a new thought/memory in the STRATA database.
 
@@ -377,6 +452,9 @@ def capture_thought(
     Returns:
         Confirmation message with the thought ID, or dedup warning
     """
+    blocked = _require_write(ctx)
+    if blocked:
+        return blocked
     # Track which agent is capturing — used to label SSE events
     global _last_known_agent
     if source and source not in ("manual", "unknown", "mcp", "pre-strata"):
@@ -460,6 +538,7 @@ def capture_legacy(
     trigger: str = "manual",
     status: str = "none",
     priority: int = 0,
+    ctx: Context = None,
 ) -> str:
     """Store a PRE-STRATA historical thought with a negative ID.
 
@@ -496,6 +575,9 @@ def capture_legacy(
     Returns:
         Confirmation message with the negative thought ID
     """
+    blocked = _require_write(ctx)
+    if blocked:
+        return blocked
     # Validate type — fall back to "thought" if unrecognized
     if thought_type not in VALID_TYPES:
         thought_type = "thought"
@@ -569,7 +651,7 @@ def capture_legacy(
 
 
 @mcp.tool()
-def semantic_search(query: str, limit: int = 10, threshold: float = 0.0, source: str = "mcp") -> str:
+def semantic_search(query: str, limit: int = 10, threshold: float = 0.0, source: str = "mcp", ctx: Context = None) -> str:
     """Search memories by MEANING, not just keywords.
 
     This is the core power of STRATA. When you search for
@@ -591,6 +673,9 @@ def semantic_search(query: str, limit: int = 10, threshold: float = 0.0, source:
     Returns:
         JSON string of matching thoughts, ranked by similarity
     """
+    blocked = _require_read(ctx)
+    if blocked:
+        return blocked
     if limit < 1:
         limit = DEFAULT_SEARCH_LIMIT
 
@@ -612,7 +697,7 @@ def semantic_search(query: str, limit: int = 10, threshold: float = 0.0, source:
 
 
 @mcp.tool()
-def list_recent(limit: int = 20, hours: int = 168, source: str = "mcp") -> str:
+def list_recent(limit: int = 20, hours: int = 168, source: str = "mcp", ctx: Context = None) -> str:
     """Browse the most recent thoughts/memories within a time window.
 
     Good for questions like "what was I capturing this week?" or
@@ -625,6 +710,9 @@ def list_recent(limit: int = 20, hours: int = 168, source: str = "mcp") -> str:
     Returns:
         JSON string of recent thoughts, newest first
     """
+    blocked = _require_read(ctx)
+    if blocked:
+        return blocked
     if limit < 1:
         limit = DEFAULT_RECENT_LIMIT
     if hours < 1:
@@ -641,7 +729,7 @@ def list_recent(limit: int = 20, hours: int = 168, source: str = "mcp") -> str:
 
 
 @mcp.tool()
-def get_stats() -> str:
+def get_stats(ctx: Context = None) -> str:
     """Get statistics about the STRATA database.
 
     Shows total thoughts, breakdown by type and source,
@@ -651,6 +739,9 @@ def get_stats() -> str:
     Returns:
         JSON string with database statistics
     """
+    blocked = _require_read(ctx)
+    if blocked:
+        return blocked
     stats = db.get_stats()
     return json.dumps(stats, indent=2)
 
@@ -664,6 +755,7 @@ def update_thought(
     people: list[str] = None,
     status: str = None,
     priority: int = None,
+    ctx: Context = None,
 ) -> str:
     """Update an existing thought in the STRATA database.
 
@@ -683,6 +775,9 @@ def update_thought(
     Returns:
         Confirmation message or error if thought not found
     """
+    blocked = _require_write(ctx)
+    if blocked:
+        return blocked
     # Validate type if provided
     if thought_type is not None and thought_type not in VALID_TYPES:
         return f"Invalid type '{thought_type}'. Valid types: {', '.join(VALID_TYPES)}"
@@ -729,7 +824,7 @@ def update_thought(
 
 
 @mcp.tool()
-def delete_thought(thought_id: int, admin_key: str = "") -> str:
+def delete_thought(thought_id: int, admin_key: str = "", ctx: Context = None) -> str:
     """Permanently delete a thought from the STRATA database.
 
     ADMIN ONLY — requires the admin_key to execute. AI agents cannot
@@ -784,7 +879,7 @@ def delete_thought(thought_id: int, admin_key: str = "") -> str:
 
 
 @mcp.tool()
-def get_thought(thought_id: int) -> str:
+def get_thought(thought_id: int, ctx: Context = None) -> str:
     """Retrieve a single thought by its ID.
 
     Useful for inspecting a thought before updating or deleting it,
@@ -796,6 +891,9 @@ def get_thought(thought_id: int) -> str:
     Returns:
         JSON string with full thought details, or error if not found
     """
+    blocked = _require_read(ctx)
+    if blocked:
+        return blocked
     thought = db.get_thought_by_id(thought_id)
     if not thought:
         return f"Thought #{thought_id} not found."
@@ -811,7 +909,7 @@ def get_thought(thought_id: int) -> str:
 
 
 @mcp.tool()
-def search_by_tag(tag: str, limit: int = 20, source: str = "mcp") -> str:
+def search_by_tag(tag: str, limit: int = 20, source: str = "mcp", ctx: Context = None) -> str:
     """Find all memories tagged with a specific tag.
 
     Tags are set when thoughts are captured. Common tags might be
@@ -825,6 +923,9 @@ def search_by_tag(tag: str, limit: int = 20, source: str = "mcp") -> str:
     Returns:
         JSON string of matching thoughts
     """
+    blocked = _require_read(ctx)
+    if blocked:
+        return blocked
     results = db.search_by_tag(tag, limit=limit)
 
     if not results:
@@ -839,7 +940,7 @@ def search_by_tag(tag: str, limit: int = 20, source: str = "mcp") -> str:
 
 
 @mcp.tool()
-def search_by_person(person: str, limit: int = 20, source: str = "mcp") -> str:
+def search_by_person(person: str, limit: int = 20, source: str = "mcp", ctx: Context = None) -> str:
     """Find all memories that mention a specific person.
 
     Searches the people field with case-insensitive partial matching.
@@ -852,6 +953,9 @@ def search_by_person(person: str, limit: int = 20, source: str = "mcp") -> str:
     Returns:
         JSON string of matching thoughts
     """
+    blocked = _require_read(ctx)
+    if blocked:
+        return blocked
     results = db.search_by_person(person, limit=limit)
 
     if not results:
@@ -866,7 +970,7 @@ def search_by_person(person: str, limit: int = 20, source: str = "mcp") -> str:
 
 
 @mcp.tool()
-def get_relevant_context(topic: str, limit: int = 10, source: str = "mcp") -> str:
+def get_relevant_context(topic: str, limit: int = 10, source: str = "mcp", ctx: Context = None) -> str:
     """Get a curated context bundle for a topic — the smart search.
 
     Unlike raw semantic_search, this tool:
@@ -886,6 +990,9 @@ def get_relevant_context(topic: str, limit: int = 10, source: str = "mcp") -> st
     Returns:
         JSON string with grouped, deduplicated results
     """
+    blocked = _require_read(ctx)
+    if blocked:
+        return blocked
     if limit < 1:
         limit = 10
 
@@ -944,7 +1051,7 @@ def get_relevant_context(topic: str, limit: int = 10, source: str = "mcp") -> st
 # ============================================================
 
 @mcp.tool()
-def find_related(thought_id: int, limit: int = 5) -> str:
+def find_related(thought_id: int, limit: int = 5, ctx: Context = None) -> str:
     """Find thoughts similar to an existing thought — "more like this."
 
     Instead of searching by text, this takes a thought you already have
@@ -961,6 +1068,9 @@ def find_related(thought_id: int, limit: int = 5) -> str:
     Returns:
         JSON string of similar thoughts (excluding the source thought)
     """
+    blocked = _require_read(ctx)
+    if blocked:
+        return blocked
     # First verify the thought exists
     source = db.get_thought_by_id(thought_id)
     if not source:
@@ -991,7 +1101,7 @@ def find_related(thought_id: int, limit: int = 5) -> str:
 
 
 @mcp.tool()
-def hybrid_search(query: str, limit: int = 10, keyword_weight: float = 0.3, threshold: float = 0.0, source: str = "mcp") -> str:
+def hybrid_search(query: str, limit: int = 10, keyword_weight: float = 0.3, threshold: float = 0.0, source: str = "mcp", ctx: Context = None) -> str:
     """Blended search combining keyword matching AND semantic meaning.
 
     Uses both FTS5 (BM25 keyword scoring) and vector cosine similarity,
@@ -1013,6 +1123,9 @@ def hybrid_search(query: str, limit: int = 10, keyword_weight: float = 0.3, thre
     Returns:
         JSON string of results with blended scores and match_type indicator
     """
+    blocked = _require_read(ctx)
+    if blocked:
+        return blocked
     if limit < 1:
         limit = DEFAULT_SEARCH_LIMIT
 
@@ -1052,6 +1165,7 @@ def search_advanced(
     date_from: str = "",
     date_to: str = "",
     limit: int = 20,
+    ctx: Context = None,
 ) -> str:
     """Multi-filter search — combine any filters in one query.
 
@@ -1078,6 +1192,9 @@ def search_advanced(
     Returns:
         JSON string of matching thoughts, newest first
     """
+    blocked = _require_read(ctx)
+    if blocked:
+        return blocked
     # Build the filters dict — only include non-empty values
     filters = {}
     if tag:
@@ -1113,12 +1230,12 @@ def search_advanced(
     db.record_access([r["id"] for r in results])
 
     sanitize_results(results)
-    log_activity("search_advanced", result_count=len(results), thought_ids=[r["id"] for r in results[:10]], source=caller)
+    log_activity("search_advanced", result_count=len(results), thought_ids=[r["id"] for r in results[:10]], source=source or "mcp")
     return json.dumps(results, indent=2, default=str)
 
 
 @mcp.tool()
-def generate_report(days: int = 7) -> str:
+def generate_report(days: int = 7, ctx: Context = None) -> str:
     """Generate a trend report for your memory activity.
 
     Compares the last N days against the previous N days to show:
@@ -1140,6 +1257,9 @@ def generate_report(days: int = 7) -> str:
     Returns:
         JSON string with the full trend report
     """
+    blocked = _require_read(ctx)
+    if blocked:
+        return blocked
     if days < 1:
         days = 7
 
@@ -1154,12 +1274,16 @@ def startup_bundle(
     project_limit: int = 5,
     blocker_limit: int = 5,
     digest_days: int = 1,
+    ctx: Context = None,
 ) -> str:
     """Get a startup context bundle in one call.
 
     Returns recent thoughts, active projects, open blockers,
     the latest digest summary, and optional agent profile defaults.
     """
+    blocked = _require_read(ctx)
+    if blocked:
+        return blocked
     if recent_limit < 1:
         recent_limit = 10
     if project_limit < 1:
@@ -1199,8 +1323,12 @@ def set_agent_profile(
     startup_mode: str = "standard",
     instructions: str = "",
     metadata: dict = None,
+    ctx: Context = None,
 ) -> str:
     """Create or update deterministic startup defaults for one agent."""
+    blocked = _require_write(ctx)
+    if blocked:
+        return blocked
     profile = db.upsert_agent_profile(
         agent_name=agent_name.strip().lower(),
         startup_mode=startup_mode.strip().lower() if startup_mode else "standard",
@@ -1211,8 +1339,11 @@ def set_agent_profile(
 
 
 @mcp.tool()
-def get_agent_profile(agent_name: str) -> str:
+def get_agent_profile(agent_name: str, ctx: Context = None) -> str:
     """Read the profile/defaults for one agent."""
+    blocked = _require_read(ctx)
+    if blocked:
+        return blocked
     profile = db.get_agent_profile(agent_name.strip().lower())
     if not profile:
         return f"No profile found for agent '{agent_name}'."
@@ -1220,11 +1351,14 @@ def get_agent_profile(agent_name: str) -> str:
 
 
 @mcp.tool()
-def generate_change_digest(days: int = 1, limit: int = 20, auto_store: bool = False) -> str:
+def generate_change_digest(days: int = 1, limit: int = 20, auto_store: bool = False, ctx: Context = None) -> str:
     """Generate a compact digest for recent changes.
 
     Set auto_store=True to persist the digest as a reference thought.
     """
+    blocked = _require_write(ctx)
+    if blocked:
+        return blocked
     if days < 1:
         days = 1
     if limit < 1:
@@ -1278,6 +1412,7 @@ def temporal_search(
     machine: str = "",
     query: str = "",
     limit: int = 20,
+    ctx: Context = None,
 ) -> str:
     """Search thoughts by time range with optional semantic filtering.
 
@@ -1303,6 +1438,9 @@ def temporal_search(
     Returns:
         JSON string of matching thoughts within the time range
     """
+    blocked = _require_read(ctx)
+    if blocked:
+        return blocked
     # Use the timerange search from db.py for the base results
     results = db.search_by_timerange(
         date_from=date_from or None,
@@ -1326,19 +1464,9 @@ def temporal_search(
         scored = []
         for r in results:
             # Look up the embedding for this thought
-            conn = db.get_db()
-            row = conn.execute(
-                "SELECT embedding FROM thought_embeddings WHERE thought_id = %s",
-                (r["id"],)
-            ).fetchone()
-            conn.close()
+            stored_vec = db.get_embedding(r["id"])
 
-            if row:
-                import struct
-                stored_vec = np.array(
-                    struct.unpack(f"{db.EMBEDDING_DIM}f", row["embedding"]),
-                    dtype=np.float32
-                )
+            if stored_vec is not None:
                 stored_norm = stored_vec / (np.linalg.norm(stored_vec) + 1e-10)
                 similarity = float(np.dot(query_norm, stored_norm))
                 r["similarity"] = round(similarity, 4)
@@ -1375,6 +1503,7 @@ def get_history(
     thought_id: int = None,
     action: str = "",
     limit: int = 50,
+    ctx: Context = None,
 ) -> str:
     """View the audit trail of memory changes.
 
@@ -1392,6 +1521,9 @@ def get_history(
     Returns:
         JSON string of history entries, newest first
     """
+    blocked = _require_read(ctx)
+    if blocked:
+        return blocked
     history = db.get_thought_history(
         thought_id=thought_id,
         action=action or None,
@@ -1487,7 +1619,15 @@ def check_admin_auth(request):
     1. Human admin key (ADMIN_KEY) via X-Admin-Key header — browser UI
     2. Human admin key via X-API-Key header — CLI/API
     3. Agent keys with can_admin=1 — toggled on by human from admin panel
-    No one else gets in. Period."""
+    4. A logged in dashboard session (Authorization: Bearer). The person who set the
+       dashboard password owns the install. Without this, a new install that never set
+       STRATA_ADMIN_KEY had no way to create its first agent key.
+    DEMO_MODE leaves this open, because the demo runs on sample data."""
+    if DEMO_MODE:
+        return None
+    auth_header = request.headers.get('authorization', '') or ''
+    if auth_header.startswith('Bearer ') and auth.validate_session(auth_header[7:]):
+        return None
     # Check X-Admin-Key header (human admin from browser)
     admin_key = request.headers.get('x-admin-key', '')
     if admin_key and ADMIN_KEY and hmac.compare_digest(str(admin_key), ADMIN_KEY):
@@ -1510,12 +1650,12 @@ def check_admin_auth(request):
 # HTTP ENDPOINTS — Health check, conversation logging, MCP
 # ============================================================
 
-# Where relay conversations get archived on the NAS
-CONVERSATIONS_DIR = "/mnt/nas-main/agent-conversations"
+# Where conversations sent to /log-conversation are saved
+CONVERSATIONS_DIR = os.environ.get("STRATA_CONVERSATIONS_DIR", os.path.join(DATA_DIR, "conversations"))
 
 async def health_check(request):
     """Simple health endpoint for monitoring.
-    Hit http://10.0.0.18:9093/health from any browser to check if it's alive."""
+    Open /health in any browser to check if it's alive."""
     stats = db.get_stats()
     return JSONResponse({
         "status": "ok",
@@ -1539,7 +1679,7 @@ async def log_conversation(request):
     No embeddings, no model loading — just file appends. Zero overhead.
     """
     # Auth check — only trusted sources should log conversations
-    auth_fail = check_auth(request)
+    auth_fail = check_auth(request, required_perm="write")
     if auth_fail:
         return auth_fail
 
@@ -1608,7 +1748,7 @@ async def api_capture(request):
     Requires X-API-Key header or Authorization: Bearer token.
     """
     # Auth check — protect against unauthorized writes to your brain
-    auth_fail = check_auth(request)
+    auth_fail = check_auth(request, required_perm="write")
     if auth_fail:
         return auth_fail
 
@@ -1698,7 +1838,7 @@ async def api_search(request):
     Requires X-API-Key header or Authorization: Bearer token.
     """
     # Auth check — protect against unauthorized reads of your brain
-    auth_fail = check_auth(request)
+    auth_fail = check_auth(request, required_perm="read")
     if auth_fail:
         return auth_fail
 
@@ -1760,7 +1900,7 @@ async def api_startup_bundle(request):
 
     GET /api/startup-bundle?agent_name=codex&recent_limit=10&project_limit=5&blocker_limit=5&digest_days=1
     """
-    auth_fail = check_auth(request)
+    auth_fail = check_auth(request, required_perm="read")
     if auth_fail:
         return auth_fail
 
@@ -1801,7 +1941,7 @@ async def api_startup_bundle(request):
 
 async def api_digest(request):
     """REST endpoint to generate and optionally persist change digests."""
-    auth_fail = check_auth(request)
+    auth_fail = check_auth(request, required_perm="read")
     if auth_fail:
         return auth_fail
 
@@ -1865,11 +2005,17 @@ async def api_digest(request):
 DASHBOARD_HTML_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dashboard.html")
 
 
+async def serve_root(request):
+    """Send the bare address to the dashboard instead of a 404."""
+    from starlette.responses import RedirectResponse
+    return RedirectResponse(url="/dashboard")
+
+
 async def serve_dashboard(request):
     """Serve the Strata web dashboard.
 
     This is the human-readable interface to your memory.
-    Hit http://10.0.0.18:9093/dashboard from any browser on the LAN.
+    Open /dashboard in any browser on the LAN.
     """
     try:
         with open(DASHBOARD_HTML_PATH, "r", encoding="utf-8") as f:
@@ -1929,7 +2075,7 @@ async def serve_constellation(request):
 
     The 3D thought-space viewer. Put this on a second monitor and watch
     the brain think. Every query lights up matching thoughts in real-time.
-    Hit http://10.0.0.18:9093/constellation from any browser on the LAN.
+    Open /constellation in any browser on the LAN.
     """
     try:
         with open(CONSTELLATION_HTML_PATH, "r", encoding="utf-8") as f:
@@ -2141,7 +2287,8 @@ async def api_stats(request):
     auth_fail = check_auth(request, required_perm="read")
     if auth_fail:
         return auth_fail
-    stats = json.loads(get_stats())
+    # The database layer, not the get_stats() tool: the tool checks an agent key that a web request does not carry
+    stats = db.get_stats()
     return JSONResponse({"status": "ok", "stats": stats})
 
 
@@ -2264,7 +2411,9 @@ async def admin_api_agents_create(request):
     can_write = body.get('can_write', True)
     can_delete = body.get('can_delete', False)
     can_admin = body.get('can_admin', False)
-    agent, error = agent_keys.create_agent(agent_name, can_read, can_write, can_delete, can_admin, notes)
+    agent, error = agent_keys.create_agent(
+        agent_name, can_read=can_read, can_write=can_write,
+        can_delete=can_delete, can_admin=can_admin, notes=notes)
     if error:
         return JSONResponse({'error': error}, status_code=400)
     return JSONResponse({'agent': agent}, status_code=201)
@@ -2347,16 +2496,7 @@ async def admin_api_agents_regen(request):
 def _init_system_config():
     """Create system_config table if it doesn't exist. Stores persistent settings
     like the MCP kill switch state so it survives server restarts."""
-    conn = db.get_db()
-    cur = conn.cursor()
-    cur.execute("""CREATE TABLE IF NOT EXISTS system_config (
-        key TEXT PRIMARY KEY,
-        value TEXT NOT NULL,
-        updated_at TIMESTAMPTZ DEFAULT NOW()
-    )""")
-    conn.commit()
-    cur.close()
-    conn.close()
+    db.init_system_config()
 
 def _load_kill_switch_state():
     """Load MCP enabled state from DB. Returns True if not set (default: on)."""
@@ -2368,7 +2508,7 @@ def _load_kill_switch_state():
         cur.close()
         conn.close()
         if row:
-            return row[0] == '1'
+            return (row['value'] if isinstance(row, dict) else row[0]) == '1'
     except Exception:
         pass
     return True  # Default: MCP is enabled
@@ -2376,12 +2516,7 @@ def _load_kill_switch_state():
 def _persist_kill_switch_state(enabled):
     """Save MCP enabled state to DB so it survives restarts."""
     try:
-        conn = db.get_db()
-        conn.execute(
-            "INSERT INTO system_config (key, value, updated_at) VALUES ('mcp_enabled', %s, NOW()) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()",
-            ('1' if enabled else '0',)
-        )
-        conn.commit()
+        db.set_system_config('mcp_enabled', '1' if enabled else '0')
     except Exception as e:
         print(f"[KILL SWITCH] Warning: could not persist state to DB: {e}")
 
@@ -2441,26 +2576,8 @@ async def dashboard_api_report(request):
     conn = db.get_db()
 
     # --- Trending tags: compare last 24h vs prior 7d ---
-    recent_tags = {}
-    rows = conn.execute(
-        "SELECT LOWER(j) as tag, COUNT(*) as cnt "
-        "FROM thoughts t, jsonb_array_elements_text(t.tags) j "
-        "WHERE t.created_at > NOW() - INTERVAL '1 day' "
-        "GROUP BY LOWER(j)"
-    ).fetchall()
-    for r in rows:
-        recent_tags[r["tag"]] = r["cnt"]
-
-    older_tags = {}
-    rows = conn.execute(
-        "SELECT LOWER(j) as tag, COUNT(*) as cnt "
-        "FROM thoughts t, jsonb_array_elements_text(t.tags) j "
-        "WHERE t.created_at > NOW() - INTERVAL '8 days' "
-        "  AND t.created_at <= NOW() - INTERVAL '1 day' "
-        "GROUP BY LOWER(j)"
-    ).fetchall()
-    for r in rows:
-        older_tags[r["tag"]] = r["cnt"]
+    recent_tags = db.get_trending_tags(1)
+    older_tags = db.get_trending_tags(8, until_days=1)
 
     rising = []
     declining = []
@@ -2505,8 +2622,9 @@ async def dashboard_api_report(request):
 async def api_auth_status(request):
     """GET /api/auth/status — Check if account is set up + validate session token.
     The dashboard calls this on every page load to decide: show setup, login, or dashboard."""
-    setup_done = auth.is_setup_complete()
-    result = {"setup_complete": setup_done, "authenticated": False}
+    # The demo skips account setup and shows the login screen, which takes a blank password.
+    setup_done = DEMO_MODE or auth.is_setup_complete()
+    result = {"setup_complete": setup_done, "authenticated": False, "demo": DEMO_MODE}
     # Check if the user has a valid session token
     auth_header = request.headers.get("authorization", "")
     if auth_header.startswith("Bearer "):
@@ -2550,6 +2668,12 @@ async def api_auth_login(request):
         return JSONResponse({"status": "error", "error": "Invalid JSON"}, status_code=400)
     password = body.get("password", "")
     remember_days = body.get("remember_days", 30)
+    if DEMO_MODE and not password:
+        # The README and config.py promise a blank password in the demo. Swap in the fixed
+        # demo password so the normal session code below runs unchanged.
+        password = DEMO_BYPASS_PASSWORD
+        if not auth.is_setup_complete():
+            auth.setup_account(password, "demo")
     if not password:
         return JSONResponse({"status": "error", "error": "Password required."})
     user = auth.login(password)
@@ -2705,6 +2829,7 @@ mcp_app.routes.insert(33, Route("/api/auth/change-password", api_auth_change_pas
 mcp_app.routes.insert(34, Route("/api/auth/sessions", api_auth_sessions, methods=["GET"]))
 mcp_app.routes.insert(35, Route("/api/auth/revoke", api_auth_revoke, methods=["POST"]))
 mcp_app.routes.insert(36, Route("/api/auth/history", api_auth_history, methods=["GET"]))
+mcp_app.routes.insert(37, Route("/", serve_root))
 
 # Wrap the entire app with OAuth bypass — this is the ASGI entrypoint
 # The middleware intercepts /.well-known/* and /register before they
@@ -2748,6 +2873,6 @@ if __name__ == "__main__":
     print(f"[strata] REST startup:    http://0.0.0.0:{PORT}/api/startup-bundle")
     print(f"[strata] REST digest:     http://0.0.0.0:{PORT}/api/digest")
     print(f"[strata] Dashboard:       http://0.0.0.0:{PORT}/dashboard")
-    print(f"[strata] Database:        PostgreSQL (strata_db)")
+    print(f"[strata] Database:        {db.DB_BACKEND}")
     print(f"[strata] Conversations:   {CONVERSATIONS_DIR}")
     uvicorn.run(app, host=HOST, port=PORT)

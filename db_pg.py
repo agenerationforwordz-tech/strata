@@ -22,6 +22,7 @@ import os
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 
+import numpy as np
 import psycopg2
 import psycopg2.extras
 import psycopg2.pool
@@ -38,7 +39,7 @@ PG_HOST = os.environ.get("STRATA_PG_HOST", "localhost")
 PG_PORT = os.environ.get("STRATA_PG_PORT", "5432")
 PG_DB = os.environ.get("STRATA_PG_DB", "strata_db")
 PG_USER = os.environ.get("STRATA_PG_USER", "strata")
-PG_PASSWORD = os.environ.get("STRATA_PG_PASSWORD", "strata_brain_2026")
+PG_PASSWORD = os.environ.get("STRATA_PG_PASSWORD", "")
 
 PG_DSN = f"host={PG_HOST} port={PG_PORT} dbname={PG_DB} user={PG_USER} password={PG_PASSWORD}"
 
@@ -1309,23 +1310,37 @@ def get_startup_bundle(
     }
 
 
-def get_thought_history(thought_id=None, limit=50):
-    """Get audit trail entries from the thought_history table."""
+def get_thought_history(thought_id=None, limit=50, action=None):
+    """Get audit trail entries from the thought_history table.
+
+    action: optional filter, 'create' / 'update' / 'delete'.
+    WHY: server.py's get_history tool has always passed action=,
+    but this function never accepted it, so every get_history call crashed
+    with "unexpected keyword argument 'action'" before any SQL ran. Added
+    last in the signature so any positional caller keeps working.
+    """
+    # Build WHERE from whichever filters were given: one query covers all four
+    # combos (none, thought only, action only, both). Only the fixed strings
+    # below go into the SQL text; every value is passed as a %s parameter.
+    conditions = []
+    params = []
+    if thought_id is not None:
+        conditions.append("thought_id = %s")
+        params.append(thought_id)
+    if action:
+        conditions.append("action = %s")
+        params.append(action)
+    where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
+    params.append(limit)
+
     with _get_conn() as conn:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-            if thought_id is not None:
-                cur.execute("""
-                    SELECT id, thought_id, action, old_content, new_content,
-                           changed_fields, source, timestamp
-                    FROM thought_history WHERE thought_id = %s
-                    ORDER BY timestamp DESC LIMIT %s
-                """, (thought_id, limit))
-            else:
-                cur.execute("""
-                    SELECT id, thought_id, action, old_content, new_content,
-                           changed_fields, source, timestamp
-                    FROM thought_history ORDER BY timestamp DESC LIMIT %s
-                """, (limit,))
+            cur.execute(f"""
+                SELECT id, thought_id, action, old_content, new_content,
+                       changed_fields, source, timestamp
+                FROM thought_history {where}
+                ORDER BY timestamp DESC LIMIT %s
+            """, params)
             rows = cur.fetchall()
 
     results = []
@@ -1400,3 +1415,64 @@ def search_by_timerange(date_from=None, date_to=None, thought_type=None, source=
         })
 
     return results
+
+
+# === Settings + dashboard helpers. SQL that only this database understands lives here, not in server.py ===
+
+def init_system_config():
+    conn = get_db()
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS system_config ("
+        "key TEXT PRIMARY KEY, value TEXT NOT NULL, "
+        "updated_at TIMESTAMPTZ DEFAULT NOW())"
+    )
+    conn.commit(); conn.close()
+
+
+def set_system_config(key, value):
+    conn = get_db()
+    conn.execute(
+        "INSERT INTO system_config (key, value, updated_at) "
+        "VALUES (%s, %s, NOW()) "
+        "ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value, updated_at=NOW()",
+        (key, value),
+    )
+    conn.commit(); conn.close()
+
+
+def get_system_config(key):
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT value FROM system_config WHERE key = %s", (key,))
+    row = cur.fetchone()
+    cur.close(); conn.close()
+    if row is None:
+        return None
+    return row["value"] if isinstance(row, dict) else row[0]
+
+
+def get_trending_tags(since_days, until_days=0):
+    conn = get_db()
+    sql = (
+        "SELECT LOWER(j) AS tag, COUNT(*) AS cnt "
+        "FROM thoughts t, jsonb_array_elements_text(t.tags) j "
+        "WHERE t.created_at > NOW() - make_interval(days => %s) "
+    )
+    params = [since_days]
+    if until_days:
+        sql += "AND t.created_at <= NOW() - make_interval(days => %s) "
+        params.append(until_days)
+    sql += "GROUP BY LOWER(j)"
+    rows = conn.execute(sql, params).fetchall()
+    conn.close()
+    return {r["tag"]: r["cnt"] for r in rows}
+
+
+def get_embedding(thought_id):
+    """A thought's stored vector as a numpy array, or None. Read as text so it works however
+    the connection is set up to return pgvector columns."""
+    with _get_conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute("SELECT embedding::text AS v FROM thought_embeddings WHERE thought_id = %s", (thought_id,))
+            row = cur.fetchone()
+    return np.array(json.loads(row["v"]), dtype=np.float32) if row else None

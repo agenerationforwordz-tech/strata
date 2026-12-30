@@ -20,6 +20,7 @@ After migration, it resets the PostgreSQL sequence so new auto-generated
 IDs start after the highest existing positive ID.
 """
 
+import os
 import sqlite3
 import struct
 import json
@@ -31,7 +32,11 @@ from pgvector.psycopg2 import register_vector
 
 # --- Config ---
 SQLITE_PATH = "/mnt/nas-main/open-brain/brain.db"
-PG_DSN = "host=localhost port=5432 dbname=strata_db user=strata password=strata_brain_2026"
+# Same settings as db_pg.py, so the copy lands in the database the server will use
+PG_DSN = "host={} port={} dbname={} user={} password='{}'".format(
+    os.environ.get("STRATA_PG_HOST", "localhost"), os.environ.get("STRATA_PG_PORT", "5432"),
+    os.environ.get("STRATA_PG_DB", "strata_db"), os.environ.get("STRATA_PG_USER", "strata"),
+    os.environ.get("STRATA_PG_PASSWORD", "").replace("\\", "\\\\").replace("'", "\\'"))
 
 
 def deserialize_embedding(blob):

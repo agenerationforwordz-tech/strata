@@ -15,8 +15,8 @@ A pre-populated Strata database so you can see what the system looks like with r
 ```bash
 git clone https://github.com/agenerationforwordz-tech/strata.git
 cd strata
-python -m venv venv
-source venv/bin/activate     # or venv\Scripts\activate on Windows
+python3 -m venv venv         # Windows: py -m venv venv
+source venv/bin/activate     # Windows: venv\Scripts\activate
 pip install -r requirements.txt
 
 # Drop the demo database into your data directory

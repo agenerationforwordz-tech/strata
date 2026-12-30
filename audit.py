@@ -72,7 +72,7 @@ _initialized = False
 def _mask_key(api_key: str) -> str:
     """Mask an API key for the audit log.
     Shows enough to identify which agent, not enough to impersonate.
-    'agent-sU1vd1THi8cL2vCDAus37eLwG1imBbsD' → 'agent-sU1v...BbsD'"""
+    'agent-EXAMPLEKEY...WXYZ' → 'agent-EXAM...WXYZ'"""
     if not api_key or len(api_key) < 14:
         return api_key or "unknown"
     return api_key[:10] + "..." + api_key[-4:]

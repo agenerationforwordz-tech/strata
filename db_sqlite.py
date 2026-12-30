@@ -1256,7 +1256,8 @@ def update_thought(
             # FTS5 contentless tables: use proper contentless delete syntax, then insert new
             conn.execute(
                 "INSERT INTO thoughts_fts(thoughts_fts, rowid, content, tags, people) VALUES('delete', ?, ?, ?, ?)",
-                (thought_id, row["content"], " ".join(current_tags), " ".join(current_people))
+                (thought_id, old_content, " ".join(json.loads(existing["tags"] or "[]")),
+                 " ".join(json.loads(existing["people"] or "[]")))
             )
             conn.execute(
                 "INSERT INTO thoughts_fts (rowid, content, tags, people) VALUES (?, ?, ?, ?)",
@@ -1646,7 +1647,7 @@ def get_startup_bundle(
     }
 
 
-def get_thought_history(thought_id=None, limit=50):
+def get_thought_history(thought_id=None, limit=50, action=None):
     """Get audit trail entries from the thought_history table.
 
     Two modes:
@@ -1661,6 +1662,7 @@ def get_thought_history(thought_id=None, limit=50):
 
     Args:
         thought_id: Optional — filter to a specific thought's history
+        action: Optional filter, 'create' / 'update' / 'delete'
         limit: Max entries to return (default 50, which is generous enough
                to see a full thought's lifecycle without overwhelming the response)
 
@@ -1669,25 +1671,21 @@ def get_thought_history(thought_id=None, limit=50):
     """
     conn = get_db()
 
+    # Build WHERE from whichever filters were given. Only fixed text goes into the SQL; values are passed as ?.
+    conditions, params = [], []
     if thought_id is not None:
-        # Mode 1: History for a specific thought — uses idx_history_thought_id index
-        rows = conn.execute(
-            """SELECT id, thought_id, action, old_content, new_content, changed_fields, source, timestamp
-               FROM thought_history
-               WHERE thought_id = ?
-               ORDER BY timestamp DESC
-               LIMIT ?""",
-            (thought_id, limit)
-        ).fetchall()
-    else:
-        # Mode 2: Recent history across all thoughts — uses idx_history_timestamp index
-        rows = conn.execute(
-            """SELECT id, thought_id, action, old_content, new_content, changed_fields, source, timestamp
-               FROM thought_history
-               ORDER BY timestamp DESC
-               LIMIT ?""",
-            (limit,)
-        ).fetchall()
+        conditions.append("thought_id = ?")
+        params.append(thought_id)
+    if action:
+        conditions.append("action = ?")
+        params.append(action)
+    where = "WHERE " + " AND ".join(conditions) if conditions else ""
+    # id breaks ties: several changes can share one second, and the newest must still come first
+    rows = conn.execute(
+        f"""SELECT id, thought_id, action, old_content, new_content, changed_fields, source, timestamp
+            FROM thought_history {where} ORDER BY timestamp DESC, id DESC LIMIT ?""",
+        (*params, limit)
+    ).fetchall()
 
     conn.close()
 
@@ -1809,3 +1807,66 @@ def search_by_timerange(date_from=None, date_to=None, thought_type=None, source=
         })
 
     return results
+
+
+# === Settings + dashboard helpers. SQL that only this database understands lives here, not in server.py ===
+
+def init_system_config():
+    conn = get_db()
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS system_config ("
+        "key TEXT PRIMARY KEY, value TEXT NOT NULL, "
+        "updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
+    )
+    conn.commit(); conn.close()
+
+
+def set_system_config(key, value):
+    conn = get_db()
+    conn.execute(
+        "INSERT INTO system_config (key, value, updated_at) "
+        "VALUES (?, ?, CURRENT_TIMESTAMP) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value, "
+        "updated_at=CURRENT_TIMESTAMP",
+        (key, value),
+    )
+    conn.commit(); conn.close()
+
+
+def get_system_config(key):
+    conn = get_db()
+    row = conn.execute("SELECT value FROM system_config WHERE key = ?", (key,)).fetchone()
+    conn.close()
+    if row is None:
+        return None
+    try:
+        return row["value"]
+    except (TypeError, IndexError, KeyError):
+        return row[0]
+
+
+def get_trending_tags(since_days, until_days=0):
+    conn = get_db()
+    sql = (
+        "SELECT LOWER(j.value) AS tag, COUNT(*) AS cnt "
+        "FROM thoughts t, json_each(t.tags) j "
+        "WHERE t.created_at > datetime('now', '-' || ? || ' days') "
+    )
+    params = [since_days]
+    if until_days:
+        sql += "AND t.created_at <= datetime('now', '-' || ? || ' days') "
+        params.append(until_days)
+    sql += "GROUP BY LOWER(j.value)"
+    rows = conn.execute(sql, params).fetchall()
+    conn.close()
+    return {r["tag"]: r["cnt"] for r in rows}
+
+
+def get_embedding(thought_id):
+    """A thought's stored vector as a numpy array, or None."""
+    conn = get_db()
+    try:
+        row = conn.execute("SELECT embedding FROM thought_embeddings WHERE thought_id = ?", (thought_id,)).fetchone()
+    finally:
+        conn.close()
+    return _deserialize_embedding(row["embedding"]) if row else None

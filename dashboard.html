@@ -1641,7 +1641,7 @@
     try {
       var savedToken = getSavedToken();
       var headers = savedToken ? { 'Authorization': 'Bearer ' + savedToken } : {};
-      document.getElementById("auth-overlay").classList.add("hidden"); loadDashboard(); return;
+      var resp = await fetch(SERVER_URL + '/api/auth/status', { headers: headers });
       if (!resp.ok) throw new Error('unreachable');
       var data = await resp.json();
       if (!data.setup_complete) { showView('setup'); return; }

@@ -78,11 +78,11 @@ CREATE TABLE IF NOT EXISTS agent_keys (
     notes TEXT DEFAULT ''
 );
 
--- Dashboard auth tables (for human login, not AI clients)
+-- Dashboard auth tables (for human login, not AI clients). The columns must match what auth_pg.py writes.
 CREATE TABLE IF NOT EXISTS users (
     id SERIAL PRIMARY KEY,
-    username TEXT UNIQUE NOT NULL,
     password_hash TEXT NOT NULL,
+    device_name TEXT DEFAULT '',
     seed_hash TEXT,
     created_at TIMESTAMPTZ DEFAULT NOW(),
     last_login TIMESTAMPTZ
@@ -90,19 +90,26 @@ CREATE TABLE IF NOT EXISTS users (
 
 CREATE TABLE IF NOT EXISTS sessions (
     token TEXT PRIMARY KEY,
+    id SERIAL,
     user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+    device_name TEXT DEFAULT '',
+    remember_days INTEGER DEFAULT 30,
     created_at TIMESTAMPTZ DEFAULT NOW(),
     expires_at TIMESTAMPTZ,
+    last_used TIMESTAMPTZ,
+    name_changed_at TIMESTAMPTZ,
     ip_address TEXT,
     user_agent TEXT
 );
 
 CREATE TABLE IF NOT EXISTS login_history (
     id SERIAL PRIMARY KEY,
-    username TEXT,
+    user_id INTEGER,
+    device_name TEXT DEFAULT '',
     success BOOLEAN DEFAULT FALSE,
     ip_address TEXT,
-    timestamp TIMESTAMPTZ DEFAULT NOW()
+    user_agent TEXT DEFAULT '',
+    created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
 -- Vault file metadata (actual files live on disk at vault/{device}/{YYYY-MM}/{thought_id}/)

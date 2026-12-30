@@ -418,16 +418,16 @@
     <div class="toast" id="toast"></div>
 
     <script>
-    var state = { adminKey: '', agents: [] };
+    var state = { adminKey: '', sessionToken: '', agents: [] };
 
     function apiCall(method, path, body) {
         var opts = {
             method: method,
-            headers: {
-                'X-Admin-Key': state.adminKey,
-                'Content-Type': 'application/json'
-            }
+            headers: { 'Content-Type': 'application/json' }
         };
+        // A logged in dashboard owner sends that login. Otherwise the admin key is sent.
+        if (state.sessionToken) opts.headers['Authorization'] = 'Bearer ' + state.sessionToken;
+        else opts.headers['X-Admin-Key'] = state.adminKey;
         if (body) opts.body = JSON.stringify(body);
         return fetch(path, opts);
     }
@@ -726,14 +726,25 @@
             .catch(function() { errEl.textContent = 'Connection failed'; });
     };
 
-    // DEMO MODE: skip the password gate entirely — auto-authenticate
-    // so users can see the kill switch and agent controls immediately.
-    // In a real instance, the admin key protects this page.
-    state.adminKey = 'demo-admin-key-2026';
-    document.getElementById('auth-gate').classList.add('hidden');
-    document.getElementById('main').classList.add('visible');
-    loadGlobalMCPState();
-    refresh();
+    function openPage() {
+        document.getElementById('auth-gate').classList.add('hidden');
+        document.getElementById('main').classList.add('visible');
+        loadGlobalMCPState();
+        refresh();
+    }
+
+    // A person logged in to the dashboard manages agents with that same login.
+    // The demo is open. Everyone else gets the admin key box.
+    try { state.sessionToken = localStorage.getItem('strata_token') || ''; } catch (e) {}
+    state.adminKey = sessionStorage.getItem('agent-admin-key') || '';
+    apiCall('GET', '/admin/api/agents')
+        .then(function(resp) {
+            if (resp.ok) { openPage(); return; }
+            state.sessionToken = '';
+            state.adminKey = '';
+            document.getElementById('auth-error').innerHTML = 'Log in at <a href="/dashboard" style="color:#7eb8da">/dashboard</a> first, or enter the admin key.';
+        })
+        .catch(function() { document.getElementById('auth-error').textContent = 'Connection failed'; });
     </script>
 </body>
 </html>
